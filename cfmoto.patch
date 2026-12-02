@@ -1,135 +1,904 @@
---- a/App/HandlebarController.swift
-+++ b/App/HandlebarController.swift
-@@ -44,11 +44,28 @@
-     // 与 Android 版保持一致的手势参数
-     private let doubleGapMS = 420.0
-     private let longPressMS = 700.0
--    private let edgeBurstGapMS = 900.0
--    private let edgeDedupeMS = 160.0
--    private let burstCount = 3
-     private let volumeEpsilon: Float = 0.02
- 
-+    /// 一次按压可能连着上报好几个音量步进（不同车型 HID 重复上报次数不一样），
-+    /// 所以先把一串边沿聚合成「一次按压窗口」，再按窗口里的停顿数和总时长判定单击 / 双击 / 长按。
-+    private let burstJoinMS = 700.0
-+    private let pressGapMS = 150.0
-+    private let burstSettleMS = 180.0
-+    private let holdThresholdMS = 650.0
-+    private let holdRepeatMS = 400.0
+diff --git a/App/EryaOutput.swift b/App/EryaOutput.swift
+new file mode 100644
+index 0000000..e0dc250
+--- /dev/null
++++ b/App/EryaOutput.swift
+@@ -0,0 +1,511 @@
++import CoreImage
++import Foundation
++import Network
++import VideoToolbox
 +
-+    /// 一次「按压」的聚合状态（▲ / ▼ 共用，因为同一时刻只可能按一个键）。
-+    private struct Burst {
-+        var key: Key = .up
-+        var start: TimeInterval = 0
-+        var last: TimeInterval = 0
-+        var edges = 0
-+        var presses = 1
-+        var longFired = false
-+        var lastRepeat: TimeInterval = 0
-+        var settle: DispatchWorkItem?
++/// 张雪 ZXJC（尔雅 EryaNet）面板的输出规格。
++/// 我们上报自己的画面尺寸，仪表回 13 字节 OK 定死宽高/帧率/码率，编码按仪表说的来。
++struct EryaProfile: Equatable {
++    let width: Int
++    let height: Int
++    let fps: Int
++    let label: String
++
++    static let zxjc = EryaProfile(width: 1280, height: 720, fps: 25, label: "张雪 ZXJC")
++
++    var encodeWidth: Int { width - width % 2 }
++    var encodeHeight: Int { height % 2 == 0 ? height : height + 1 }
++    var title: String { "\(width)×\(height)" }
++}
++
++/// 张雪仪表投屏输出：把 CarPlay 的 H.264 解回像素、缩放到仪表尺寸重新编码，
++/// 再按尔雅协议（TCP 11111 镜像 / 11113 控制）主动推流。
++final class EryaOutput {
++    private let queue: DispatchQueue
++    private var session: Session?
++
++    init(name: String = "erya") {
++        queue = DispatchQueue(label: "CarWithin.\(name)", qos: .userInitiated)
 +    }
 +
-     private struct Gesture {
-         var pendingSingle: DispatchWorkItem?
-         var pendingLong: DispatchWorkItem?
-@@ -59,6 +76,7 @@
-     }
- 
-     private var gestures: [Key: Gesture] = [:]
-+    private var burst: Burst?
-     private var running = false
-     private var observingVolume = false
-     private var pinnedVolume: Float = 0.5
-@@ -114,6 +132,8 @@
-             $0.pendingLong?.cancel()
-         }
-         gestures.removeAll()
-+        burst?.settle?.cancel()
-+        burst = nil
-         volumeRestoreWork.forEach { $0.cancel() }
-         volumeRestoreWork.removeAll()
-         volumeView?.removeFromSuperview()
-@@ -130,24 +150,67 @@
-         // 我们自己复位造成的回调
-         if abs(volume - pinnedVolume) < volumeEpsilon { return }
-         let isUp = volume > pinnedVolume
--        let key: Key = isUp ? .up : .down
-+        handleEdge(isUp: isUp)
-+        lockVolume()
++    deinit { stop() }
++
++    func start(localAddress: String, targetAddress: String, profile: EryaProfile,
++               onState: @escaping (String) -> Void, onLog: @escaping (String) -> Void,
++               requestKeyframe: @escaping () -> Void) {
++        stop()
++        let next = Session(queue: queue, target: targetAddress, profile: profile,
++                           onState: onState, onLog: onLog, requestKeyframe: requestKeyframe)
++        session = next
++        next.start()
 +    }
 +
-+    /// 音量边沿 → 聚合到一次「按压」里，不再用「连续 3 次才算长按」的死规则。
-+    ///
-+    /// 老车型按一下只上报 1 次；新车型按一下会连报 3~5 次（HID 重复），
-+    /// 之前的写法一按就被判成连发，所以只剩长按能用。
-+    private func handleEdge(isUp: Bool) {
-         let stamp = now
--        var gesture = gestures[key] ?? Gesture()
--        let gap = stamp - gesture.lastEdge
--        if gap < edgeDedupeMS { return }
--        // 按住不放时音量会连续变化，间隔很短就按"连发"处理
--        gesture.edgeRun = (gap < edgeBurstGapMS && gesture.edgeRun > 0) ? gesture.edgeRun + 1 : 1
--        gesture.lastEdge = stamp
--        gestures[key] = gesture
--
--        if gesture.edgeRun >= burstCount {
--            // 连发：立刻滚动，不再参与单击/双击判定
--            cancelPendingSingle(key)
--            dispatch(.long, key)
--        } else {
--            tap(key)
-+        let key: Key = isUp ? .up : .down
-+        var current = burst ?? Burst(key: key)
-+        // 换键，或者离上一边沿太久 → 当作新的一次按压
-+        if current.edges == 0 || current.key != key || stamp - current.last >= burstJoinMS {
-+            burst?.settle?.cancel()
-+            current = Burst(key: key)
-+            current.start = stamp
-+            current.presses = 1
-+        } else if stamp - current.last >= pressGapMS {
-+            // 窗口里出现明显停顿 → 这是又按了一下（双击的第二次）
-+            current.presses += 1
-         }
--        lockVolume()
-+        current.edges += 1
-+        current.last = stamp
-+        current.key = key
++    func append(_ data: Data, codec: VideoCodec, keyframe: Bool) {
++        guard codec == .h264 else { return }
++        session?.append(data, keyframe: keyframe)
++    }
 +
-+        let held = stamp - current.start
-+        if held >= holdThresholdMS {
-+            if !current.longFired {
-+                current.longFired = true
-+                current.settle?.cancel()
-+                current.settle = nil
-+                current.lastRepeat = stamp
-+                cancelPendingSingle(key)
-+                onLog?("把手键 \(key.handlebarKey.name) 按住 → 连发")
-+                dispatch(.long, key)
-+            } else if stamp - current.lastRepeat >= holdRepeatMS {
-+                current.lastRepeat = stamp
-+                dispatch(.long, key)
++    func stop() {
++        guard let previous = session else { return }
++        session = nil
++        previous.cancel()
++    }
++
++    private final class Session: @unchecked Sendable {
++        let queue: DispatchQueue
++        let target: String
++        let profile: EryaProfile
++        let onState: (String) -> Void
++        let onLog: (String) -> Void
++        let requestKeyframe: () -> Void
++        private let lock = NSLock()
++        private var cancelled = false
++        private var acceptingFrames = true
++        private var queued = 0
++        private var skipping = false
++        private let startedAt = ProcessInfo.processInfo.systemUptime
++        private var encodeWidth: Int
++        private var encodeHeight: Int
++        private var fps: Int
++        private var bitrate: Int
++        private var panel: EryaWire.Panel?
++        private var encoder: H264Encoder?
++        private var decoder: TailingH264Decoder?
++        private var parameters = VideoParameterSets(codec: .h264)
++        private var waitingForIDR = true
++        private var latest: CVPixelBuffer?
++        private var decoded: CVPixelBuffer?
++        private var decodeError: Error?
++        private var encoded: Result<H264EncodedFrame, Error>?
++        private lazy var compositor = CIContext(options: [.useSoftwareRenderer: true, .cacheIntermediates: false])
++        private var lastKeyframe = -Double.infinity
++        private var lastCodecFailure = -Double.infinity
++        private var status = ""
++        private var mirror: NWConnection?
++        private var control: NWConnection?
++        private var inbox = Data()
++        private var attempts = 0
++        private var handshakeTimer: DispatchSourceTimer?
++        private var pushTimer: DispatchSourceTimer?
++        private var heartbeatTimer: DispatchSourceTimer?
++        private var retries = 0
++        private var framesSent = 0
++        private var acks = 0
++        private var lastAckAt = 0.0
++        private var firstFramePending = true
++
++        init(queue: DispatchQueue, target: String, profile: EryaProfile,
++             onState: @escaping (String) -> Void, onLog: @escaping (String) -> Void,
++             requestKeyframe: @escaping () -> Void) {
++            self.queue = queue
++            self.target = target
++            self.profile = profile
++            self.encodeWidth = profile.encodeWidth
++            self.encodeHeight = profile.encodeHeight
++            self.fps = profile.fps
++            self.bitrate = 3_000_000
++            self.onState = onState
++            self.onLog = onLog
++            self.requestKeyframe = requestKeyframe
++        }
++
++        private var active: Bool { lock.withLock { !cancelled } }
++
++        func start() {
++            report("正在连接\(profile.label)仪表…")
++            queue.async { [self] in openMirror() }
++        }
++
++        func cancel() {
++            lock.withLock { cancelled = true; acceptingFrames = false }
++            queue.async { [self] in
++                if let connection = mirror {
++                    connection.send(content: EryaWire.frame(opcode: EryaWire.functionMirrorStop, payload: Data()),
++                                    completion: .contentProcessed { _ in })
++                }
++                teardown(retry: false)
++                report("已停止投屏")
 +            }
 +        }
 +
-+        // 结算：burstSettleMS 内没有新边沿，就认为这次按压结束了
-+        let lastEdge = current.last
-+        let edges = current.edges
-+        let item = DispatchWorkItem { [weak self] in
-+            guard let self, self.running, let b = self.burst else { return }
-+            guard b.last == lastEdge, b.edges == edges else { return }
-+            self.burst = nil
-+            if b.longFired { return }
-+            if b.presses >= 2 {
-+                self.cancelPendingSingle(b.key)
-+                self.dispatch(.double, b.key)
-+            } else {
-+                self.tap(b.key)
++        // MARK: 连接
++
++        private func tcpParameters() -> NWParameters {
++            let parameters = NWParameters.tcp
++            parameters.allowLocalEndpointReuse = true
++            parameters.prohibitedInterfaceTypes = [.cellular]
++            return parameters
++        }
++
++        private func openMirror() {
++            guard active else { return }
++            guard let port = NWEndpoint.Port(rawValue: EryaWire.mirrorPort) else { return }
++            let connection = NWConnection(host: NWEndpoint.Host(target), port: port, using: tcpParameters())
++            mirror = connection
++            connection.stateUpdateHandler = { [weak self] state in
++                guard let self else { return }
++                switch state {
++                case .ready:
++                    self.report("已连上 \(self.target):\(EryaWire.mirrorPort)，正在协商画面…")
++                    self.beginHandshake()
++                case .failed(let error):
++                    self.fail("镜像端口连接失败：\(error.localizedDescription)")
++                case .waiting(let error):
++                    self.onLog?("镜像端口等待网络：\(error.localizedDescription)")
++                default:
++                    break
++                }
++            }
++            connection.start(queue: queue)
++            receiveMirror(connection)
++            openControl()
++        }
++
++        private func openControl() {
++            guard active, control == nil, let port = NWEndpoint.Port(rawValue: EryaWire.controlPort) else { return }
++            let connection = NWConnection(host: NWEndpoint.Host(target), port: port, using: tcpParameters())
++            control = connection
++            connection.stateUpdateHandler = { [weak self] state in
++                if case .ready = state { self?.onLog?("EY 控制通道已连上（\(self?.target ?? ""):\(EryaWire.controlPort)）") }
++            }
++            connection.start(queue: queue)
++            receiveControl(connection)
++        }
++
++        private func receiveMirror(_ connection: NWConnection) {
++            connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, complete, error in
++                guard let self else { return }
++                if let data, !data.isEmpty {
++                    self.inbox.append(data)
++                    self.consumeInbox()
++                }
++                if let error {
++                    self.onLog?("镜像收包结束：\(error.localizedDescription)")
++                    if self.active { self.fail("镜像连接中断") }
++                    return
++                }
++                if complete { return }
++                self.receiveMirror(connection)
 +            }
 +        }
-+        current.settle?.cancel()
-+        current.settle = item
-+        DispatchQueue.main.asyncAfter(deadline: .now() + burstSettleMS / 1000, execute: item)
-+        burst = current
++
++        /// 控制通道只读不写：车端下行 JSON 全部读掉，投屏本身不依赖它。
++        private func receiveControl(_ connection: NWConnection) {
++            connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, complete, error in
++                guard let self else { return }
++                if let data, !data.isEmpty, data.count > 16 {
++                    self.onLog?("EY 控制下行 \(data.count) 字节")
++                }
++                if error != nil || complete { return }
++                self.receiveControl(connection)
++            }
++        }
++
++        private func beginHandshake() {
++            attempts = 0
++            tickHandshake()
++            handshakeTimer?.cancel()
++            let timer = DispatchSource.makeTimerSource(queue: queue)
++            timer.schedule(deadline: .now() + .milliseconds(500), repeating: .milliseconds(500))
++            timer.setEventHandler { [weak self] in self?.tickHandshake() }
++            handshakeTimer = timer
++            timer.resume()
++        }
++
++        private func tickHandshake() {
++            guard active else { return }
++            guard panel == nil else {
++                handshakeTimer?.cancel(); handshakeTimer = nil
++                return
++            }
++            attempts += 1
++            guard attempts <= 15 else {
++                handshakeTimer?.cancel(); handshakeTimer = nil
++                fail("15 次 MIRROR_START 都没拿到 OK，请重启仪表后再试")
++                return
++            }
++            send(mirror, EryaWire.mirrorStart(width: profile.width, height: profile.height))
++        }
++
++        private func send(_ connection: NWConnection?, _ data: Data) {
++            guard let connection else { return }
++            connection.send(content: data, completion: .contentProcessed { _ in })
++        }
++
++        // MARK: 收包
++
++        private func consumeInbox() {
++            while active {
++                if let head = inbox.first {
++                    if head == 0x4F {
++                        guard inbox.count >= 13 else { return }
++                        let body = inbox.subdata(in: 2..<13)
++                        inbox.removeFirst(13)
++                        if panel == nil, let parsed = EryaWire.panel(from: body) { adopt(parsed) }
++                        continue
++                    }
++                    if head == 0x54 {
++                        guard inbox.count >= 15 else { return }
++                        inbox.removeFirst(15)
++                        continue
++                    }
++                }
++                guard inbox.count >= 12, let length = EryaWire.payloadLength(head: inbox.prefix(12)) else { return }
++                guard inbox.count >= 12 + length else { return }
++                let opcode = EryaWire.opcode(inbox.prefix(12)) ?? 0
++                let payload = inbox.subdata(in: 12..<(12 + length))
++                inbox.removeFirst(12 + length)
++                if opcode == EryaWire.functionAck {
++                    acks += 1
++                    lastAckAt = ProcessInfo.processInfo.systemUptime
++                    if acks <= 2 || acks % 200 == 0 {
++                        onLog?("尔雅 ACK \(String(decoding: payload.prefix(80), as: UTF8.self))")
++                    }
++                } else if opcode == EryaWire.functionSize {
++                    onLog?("仪表要求改宽高：\(String(decoding: payload, as: UTF8.self))")
++                } else {
++                    onLog?("尔雅回包 func=\(opcode) len=\(payload.count)")
++                }
++            }
++        }
++
++        private func adopt(_ parsed: EryaWire.Panel) {
++            handshakeTimer?.cancel(); handshakeTimer = nil
++            panel = parsed
++            let width = parsed.landscapeWidth > 0 ? parsed.landscapeWidth : parsed.portraitWidth
++            let height = parsed.landscapeHeight > 0 ? parsed.landscapeHeight : parsed.portraitHeight
++            encodeWidth = EryaWire.even(width)
++            encodeHeight = EryaWire.even(height)
++            fps = parsed.fps
++            bitrate = max(parsed.kbps, 800) * 1000
++            onLog?("尔雅面板：竖屏 \(parsed.portraitWidth)×\(parsed.portraitHeight) · 横屏 \(parsed.landscapeWidth)×\(parsed.landscapeHeight) · \(parsed.fps)fps · \(parsed.kbps)kbps")
++            report("仪表参数 \(encodeWidth)×\(encodeHeight) @\(fps)fps \(parsed.kbps)kbps，等待画面…")
++            startPush()
++            startHeartbeat()
++        }
++
++        // MARK: 推流
++
++        private func startPush() {
++            pushTimer?.cancel()
++            let timer = DispatchSource.makeTimerSource(queue: queue)
++            let rate = max(5, min(60, fps))
++            timer.schedule(deadline: .now(), repeating: .milliseconds(Int(1000 / Double(rate))))
++            timer.setEventHandler { [weak self] in self?.tickPush() }
++            pushTimer = timer
++            timer.resume()
++        }
++
++        private func tickPush() {
++            guard active, panel != nil else { return }
++            guard let image = latest else { return }
++            let now = ProcessInfo.processInfo.systemUptime
++            guard let frame = encode(image, at: now, forceKeyframe: firstFramePending) else { return }
++            if frame.isKeyframe { firstFramePending = false }
++            let stamp = Int((now - startedAt) * 1000)
++            send(mirror, EryaWire.video(stampMS: stamp, h264: frame.data))
++            framesSent += 1
++            if framesSent == 5 { report("正在投屏 · \(encodeWidth)×\(encodeHeight) · 尔雅(TCP)") }
++            if framesSent % 200 == 0 { onLog?("尔雅已送 \(framesSent) 帧 · ACK \(acks)") }
++        }
++
++        private func startHeartbeat() {
++            heartbeatTimer?.cancel()
++            let timer = DispatchSource.makeTimerSource(queue: queue)
++            timer.schedule(deadline: .now() + 12, repeating: .seconds(12))
++            timer.setEventHandler { [weak self] in
++                guard let self else { return }
++                guard self.acks > 0 else {
++                    self.onLog?("尔雅面板未回 ACK（该车型可能不回包，不影响推送）")
++                    return
++                }
++                let now = ProcessInfo.processInfo.systemUptime
++                if now - self.lastAckAt > 12 {
++                    self.onLog?("尔雅 12 秒没有 ACK，车端可能已退出投屏")
++                    self.lastAckAt = now
++                }
++            }
++            heartbeatTimer = timer
++            timer.resume()
++        }
++
++        private func fail(_ message: String) {
++            guard active else { return }
++            onLog?("\(profile.label)输出失败：\(message)")
++            report("\(profile.label)：\(message)")
++            teardown(retry: true)
++        }
++
++        private func teardown(retry: Bool) {
++            handshakeTimer?.cancel(); handshakeTimer = nil
++            pushTimer?.cancel(); pushTimer = nil
++            heartbeatTimer?.cancel(); heartbeatTimer = nil
++            mirror?.cancel(); mirror = nil
++            control?.cancel(); control = nil
++            inbox.removeAll()
++            encoder?.invalidate(); encoder = nil
++            decoder?.invalidate(); decoder = nil
++            waitingForIDR = true
++            lastKeyframe = -.infinity
++            firstFramePending = true
++            lock.withLock {
++                queued = 0
++                skipping = false
++                latest = nil
++            }
++            guard active, retry else { return }
++            retries += 1
++            guard retries <= 5 else {
++                report("\(profile.label)：多次连不上仪表，请确认仪表停在「手机互联」页")
++                return
++            }
++            report("\(profile.label)：3 秒后重连（第 \(retries) 次）")
++            queue.asyncAfter(deadline: .now() + 3) { [weak self] in
++                guard let self, self.active else { return }
++                self.openMirror()
++            }
++        }
++
++        // MARK: CarPlay 码流 → 像素
++
++        func append(_ data: Data, keyframe: Bool) {
++            let (accepted, needsKeyframe) = lock.withLock {
++                guard !cancelled, acceptingFrames else { return (false, false) }
++                if queued >= 6 {
++                    let request = !skipping
++                    skipping = true
++                    return (false, request)
++                }
++                guard !skipping || keyframe else { return (false, false) }
++                skipping = false
++                queued += 1
++                return (true, false)
++            }
++            if needsKeyframe { requestKeyframe() }
++            guard accepted else { return }
++            queue.async { [self] in
++                defer { lock.withLock { queued -= 1 } }
++                guard lock.withLock({ !cancelled }) else { return }
++                decode(data, keyframe: keyframe)
++            }
++        }
++
++        private func decode(_ data: Data, keyframe: Bool) {
++            do {
++                var picture: [Data] = []
++                for unit in try AnnexB.units(in: data) {
++                    if VideoCodec.h264.parameterSet(unit) != nil {
++                        if parameters.absorb(unit) { waitingForIDR = true }
++                    } else { picture.append(unit) }
++                }
++                if waitingForIDR {
++                    guard parameters.isComplete, keyframe, !picture.isEmpty else { return }
++                    guard ProcessInfo.processInfo.systemUptime - lastCodecFailure >= 0.5 else {
++                        requestKeyframe()
++                        return
++                    }
++                    decoder?.invalidate()
++                    decoder = try TailingH264Decoder(configuration: parameters.decoderConfigurationRecord(),
++                        output: { [weak self] image in
++                            guard let self else { return }
++                            self.lock.withLock { self.decoded = image }
++                        }, failure: { [weak self] error in
++                            guard let self else { return }
++                            self.lock.withLock { self.decodeError = error }
++                        })
++                    waitingForIDR = false
++                }
++                guard let decoder, !picture.isEmpty else { return }
++                try decoder.decode(AnnexB.lengthPrefixed(picture),
++                    presentationTimeMicroseconds: Int64(ProcessInfo.processInfo.systemUptime * 1_000_000), isKeyframe: keyframe)
++                decoder.waitForFrames()
++                let (image, error) = lock.withLock {
++                    defer { decoded = nil; decodeError = nil }
++                    return (decoded, decodeError)
++                }
++                if let error { throw error }
++                if let image { latest = image }
++            } catch {
++                decoder?.invalidate()
++                decoder = nil
++                lock.withLock { decoded = nil; decodeError = nil }
++                waitingForIDR = true
++                logCodecFailure("解码", error)
++                requestKeyframe()
++            }
++        }
++
++        // MARK: 像素 → 尔雅码流
++
++        private func encode(_ image: CVPixelBuffer, at now: Double, forceKeyframe: Bool) -> H264EncodedFrame? {
++            do {
++                if encoder == nil {
++                    guard now - lastCodecFailure >= 0.5 else { return nil }
++                    encoder = try H264Encoder(width: encodeWidth, height: encodeHeight,
++                                              fps: fps, bitrate: bitrate) { [weak self] result in
++                        guard let self else { return }
++                        self.lock.withLock { self.encoded = result }
++                    }
++                    lastKeyframe = -.infinity
++                }
++                guard let encoder else { return nil }
++                let stamp = CMTime(seconds: now, preferredTimescale: 1_000_000)
++                try encoder.encode(try fittedImage(image), presentationTime: stamp,
++                                   forceKeyframe: forceKeyframe || lastKeyframe == -.infinity)
++                encoder.complete()
++                let result = lock.withLock {
++                    defer { encoded = nil }
++                    return encoded
++                }
++                let frame = try result?.get()
++                if frame?.isKeyframe == true { lastKeyframe = now }
++                return frame
++            } catch H264EncoderError.frameDropped {
++                return nil
++            } catch {
++                encoder?.invalidate()
++                encoder = nil
++                lastKeyframe = -.infinity
++                lock.withLock { encoded = nil }
++                logCodecFailure("编码", error)
++                return nil
++            }
++        }
++
++        private func fittedImage(_ image: CVPixelBuffer) throws -> CVPixelBuffer {
++            let width = encodeWidth, height = encodeHeight
++            if CVPixelBufferGetWidth(image) == width, CVPixelBufferGetHeight(image) == height { return image }
++            var buffer: CVPixelBuffer?
++            let status = CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA,
++                                             [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &buffer)
++            guard status == kCVReturnSuccess, let buffer else {
++                throw ConfigurationError("无法分配\(profile.label)缩放画面（\(status)）")
++            }
++            let source = CIImage(cvPixelBuffer: image)
++            let scale = min(CGFloat(width) / source.extent.width, CGFloat(height) / source.extent.height)
++            let scaled = source.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
++            let positioned = scaled.transformed(by: CGAffineTransform(
++                translationX: (CGFloat(width) - scaled.extent.width) / 2,
++                y: (CGFloat(height) - scaled.extent.height) / 2))
++            let bounds = CGRect(x: 0, y: 0, width: width, height: height)
++            compositor.render(positioned.composited(over: CIImage(color: .black)).cropped(to: bounds),
++                              to: buffer, bounds: bounds, colorSpace: CGColorSpaceCreateDeviceRGB())
++            return buffer
++        }
++
++        private func logCodecFailure(_ stage: String, _ error: Error) {
++            let now = ProcessInfo.processInfo.systemUptime
++            if now - lastCodecFailure > 4 { onLog?("\(profile.label)\(stage)恢复：\(error.localizedDescription)") }
++            lastCodecFailure = now
++        }
++
++        private func report(_ message: String) {
++            guard active, message != status else { return }
++            status = message
++            DispatchQueue.main.async { [weak self] in
++                guard let self, self.active else { return }
++                self.onState(message)
++            }
++        }
++    }
++}
+diff --git a/App/EryaWire.swift b/App/EryaWire.swift
+new file mode 100644
+index 0000000..2d5c4a7
+--- /dev/null
++++ b/App/EryaWire.swift
+@@ -0,0 +1,103 @@
++import Foundation
++
++/// 尔雅网络（EryaNet）镜像线格式 —— 张雪 ZXJC 面板用的新版。
++///
++/// 包头 12 字节：`AA BB CC | func | 4B 保留 | 4B 长度(小端)`，后面跟负载。
++/// 功能码：0 视频、1 音频、2 SSID、3 密码、4 开始镜像、5 停止镜像、6 改宽高、15 ACK。
++/// 仪表回包：`'O','K'` + 11 字节（竖屏宽高、横屏宽高、fps、kbps，全部小端）。
++enum EryaWire {
++    /// 镜像码流端口（TCP）
++    static let mirrorPort: UInt16 = 11111
++    /// `EY` JSON 控制端口（TCP）
++    static let controlPort: UInt16 = 11113
++
++    static let functionVideo: UInt8 = 0
++    static let functionAudio: UInt8 = 1
++    static let functionMirrorStart: UInt8 = 4
++    static let functionMirrorStop: UInt8 = 5
++    static let functionSize: UInt8 = 6
++    static let functionAck: UInt8 = 15
++
++    /// 仪表协商出来的画面参数。
++    struct Panel {
++        let portraitWidth: Int
++        let portraitHeight: Int
++        let landscapeWidth: Int
++        let landscapeHeight: Int
++        let fps: Int
++        let kbps: Int
++    }
++
++    static func even(_ value: Int) -> Int { value % 2 == 0 ? value : value + 1 }
++
++    static func frame(opcode: UInt8, payload: Data) -> Data {
++        var out = Data(capacity: 12 + payload.count)
++        out.append(contentsOf: [0xAA, 0xBB, 0xCC, opcode, 0, 0, 0, 0])
++        let length = UInt32(payload.count)
++        out.append(contentsOf: [
++            UInt8(length & 0xFF),
++            UInt8((length >> 8) & 0xFF),
++            UInt8((length >> 16) & 0xFF),
++            UInt8((length >> 24) & 0xFF)
++        ])
++        out.append(payload)
++        return out
++    }
++
++    /// MIRROR_START：短边 2B 小端 + 长边 2B 小端（我们自己的画面尺寸）。
++    static func mirrorStart(width: Int, height: Int) -> Data {
++        let short = UInt16(min(width, height) & 0xFFFF)
++        let long = UInt16(max(width, height) & 0xFFFF)
++        var payload = Data(capacity: 4)
++        payload.append(contentsOf: [UInt8(short & 0xFF), UInt8((short >> 8) & 0xFF),
++                                    UInt8(long & 0xFF), UInt8((long >> 8) & 0xFF)])
++        return frame(opcode: functionMirrorStart, payload: payload)
++    }
++
++    /// 视频帧：4B 毫秒时间戳（小端，自本次开流起算）+ Annex-B 码流。
++    static func video(stampMS: Int, h264: Data) -> Data {
++        let stamp = UInt32(truncatingIfNeeded: stampMS)
++        var payload = Data(capacity: 4 + h264.count)
++        payload.append(contentsOf: [
++            UInt8(stamp & 0xFF),
++            UInt8((stamp >> 8) & 0xFF),
++            UInt8((stamp >> 16) & 0xFF),
++            UInt8((stamp >> 24) & 0xFF)
++        ])
++        payload.append(h264)
++        return frame(opcode: functionVideo, payload: payload)
++    }
++
++    /// 解析 `'O','K'` 之后的 11 字节。
++    static func panel(from bytes: Data) -> Panel? {
++        guard bytes.count >= 11 else { return nil }
++        let value = [UInt8](bytes.prefix(11))
++        func u16(_ index: Int) -> Int { Int(value[index]) | (Int(value[index + 1]) << 8) }
++        let portraitWidth = even(u16(0))
++        let portraitHeight = even(u16(2))
++        let landscapeWidth = even(u16(4))
++        let landscapeHeight = even(u16(6))
++        let fpsRaw = Int(value[8])
++        let kbps = u16(9)
++        guard portraitWidth > 0 || landscapeWidth > 0, (portraitHeight > 0 || landscapeHeight > 0) else { return nil }
++        return Panel(portraitWidth: portraitWidth, portraitHeight: portraitHeight,
++                     landscapeWidth: landscapeWidth, landscapeHeight: landscapeHeight,
++                     fps: (5...60).contains(fpsRaw) ? fpsRaw : 25,
++                     kbps: kbps > 0 ? kbps : 3000)
++    }
++
++    /// 从 12 字节头里取负载长度（小端）。
++    static func payloadLength(head: Data) -> Int? {
++        guard head.count >= 12 else { return nil }
++        let value = [UInt8](head.prefix(12))
++        guard value[0] == 0xAA, value[1] == 0xBB, value[2] == 0xCC else { return nil }
++        let length = Int(value[8]) | (Int(value[9]) << 8) | (Int(value[10]) << 16) | (Int(value[11]) << 24)
++        guard length >= 0, length <= 8 * 1024 * 1024 else { return nil }
++        return length
++    }
++
++    static func opcode(_ head: Data) -> UInt8? {
++        guard head.count >= 4 else { return nil }
++        return [UInt8](head.prefix(4))[3]
++    }
++}
+diff --git a/App/NativeReceiver.swift b/App/NativeReceiver.swift
+index 4b2efe5..9e963a1 100644
+--- a/App/NativeReceiver.swift
++++ b/App/NativeReceiver.swift
+@@ -54,6 +54,8 @@ final class NativeReceiver {
+     private let cfmoto5 = CfmotoOutput(name: "cfmoto5")
+     private let cfmoto62 = CfmotoOutput(name: "cfmoto62")
+     var onCfmotoState: ((String) -> Void)?
++    private let erya = EryaOutput(name: "erya")
++    var onEryaState: ((String) -> Void)?
+     private let tailing = TailingOutput()
+     var onTailingState: ((String) -> Void)?
+     private lazy var carLink = CarLinkRelay(queue: queue)
+@@ -117,6 +119,12 @@ final class NativeReceiver {
+                              onLog: { [weak self] in self?.log($0) },
+                              requestKeyframe: { [weak self] in self?.requestKeyFrame(reason: "春风解码恢复") })
+             }
++            if let profile = configuration.eryaProfile, let target = configuration.eryaAddress, !target.isEmpty {
++                self.erya.start(localAddress: configuration.address, targetAddress: target, profile: profile,
++                                onState: { [weak self] in self?.onEryaState?($0) },
++                                onLog: { [weak self] in self?.log($0) },
++                                requestKeyframe: { [weak self] in self?.requestKeyFrame(reason: "张雪解码恢复") })
++            }
+             if let target = configuration.ninebotAddress {
+                 self.ninebot.start(localAddress: configuration.address, targetAddress: target,
+                     onState: { [weak self] in self?.onNinebotState?($0) },
+@@ -339,6 +347,7 @@ final class NativeReceiver {
+         ninebot.stop()
+         cfmoto5.stop()
+         cfmoto62.stop()
++        erya.stop()
+         tailing.stop()
+         carLink.stop()
+         #if DEBUG
+@@ -435,6 +444,7 @@ final class NativeReceiver {
+                     self.videoOutput.append(data, codec: codec)
+                     if configuration.zeehoAddress != nil { self.zeeho.append(data, codec: codec, keyframe: keyframe) }
+                     if configuration.ninebotAddress != nil { self.ninebot.append(data, codec: codec, keyframe: keyframe) }
++                    if configuration.eryaProfile != nil { self.erya.append(data, codec: codec, keyframe: keyframe) }
+                     if let cfmoto = configuration.cfmotoProfile {
+                         let output = cfmoto == .sixInch ? self.cfmoto62 : self.cfmoto5
+                         output.append(data, codec: codec, keyframe: keyframe)
+diff --git a/App/ReceiverConfiguration.swift b/App/ReceiverConfiguration.swift
+index 4653eef..a3731bb 100644
+--- a/App/ReceiverConfiguration.swift
++++ b/App/ReceiverConfiguration.swift
+@@ -32,6 +32,9 @@ struct ReceiverConfiguration {
+     var cfmotoAddress: String?
+     var cfmotoProfile: CfmotoProfile?
+     var ninebotAddress: String?
++    /// 张雪 ZXJC（尔雅 EryaNet）：连仪表 11113 读控制、11111 推 H.264，先发 MIRROR_START 等 OK。
++    var eryaAddress: String?
++    var eryaProfile: EryaProfile?
+     var tailingAddress: String?
+     var tailingPhoneInfo: TailingPhoneInfo?
+     var carLinkRelayAddress: String?
+@@ -164,6 +167,15 @@ struct ReceiverConfiguration {
+                 throw ConfigurationError("请输入春风仪表真实的 IPv4 地址（不能用网段地址 .0 或广播地址 .255），留空则自动取网关 .1。")
+             }
+         }
++        if let eryaAddress, !eryaAddress.isEmpty {
++            var target = in_addr()
++            guard inet_pton(AF_INET, eryaAddress, &target) == 1, eryaAddress != address,
++                  !eryaAddress.hasPrefix("127."), !eryaAddress.hasPrefix("0."),
++                  !eryaAddress.hasPrefix("169.254."), UInt32(bigEndian: target.s_addr) < 0xe0000000,
++                  !eryaAddress.hasSuffix(".0"), !eryaAddress.hasSuffix(".255") else {
++                throw ConfigurationError("请输入张雪仪表真实的 IPv4 地址（热点网关一般 192.168.21.1）。")
++            }
++        }
+         if let ninebotAddress {
+             var target = in_addr()
+             guard inet_pton(AF_INET, ninebotAddress, &target) == 1, ninebotAddress != address,
+diff --git a/App/ReceiverViewController.swift b/App/ReceiverViewController.swift
+index f70c70c..79f95b9 100644
+--- a/App/ReceiverViewController.swift
++++ b/App/ReceiverViewController.swift
+@@ -154,6 +154,14 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+         ninebotStatus.text = message
+         ninebotCardStatus.text = message
      }
- 
-     // MARK: - Now Playing（SET）
++    private let eryaCard = UIStackView()
++    private let eryaCardStatus = UILabel()
++    private let eryaStatus = StatusLabel()
++    private let eryaAddressField = UITextField()
++    private func updateEryaStatus(_ message: String) {
++        eryaStatus.text = message
++        eryaCardStatus.text = message
++    }
+     private let tailingCard = UIStackView()
+     private let tailingCardStatus = UILabel()
+     private let tailingAddressField = UITextField()
+@@ -190,11 +198,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+     /// 原车把手按键（▲ / ▼ / SET），详见 HandlebarController。
+     private let handlebar = HandlebarController()
+     private let handlebarSwitch = UISwitch()
+-    private let headUnitOutput = ChoiceMenu(items: ["浏览器", "CarLife", "AirPlay", "台铃 4.3 寸", "九号 5 寸", "极核 6.2 寸", "春风 5 寸", "春风 6.2 寸"])
++    private let headUnitOutput = ChoiceMenu(items: ["浏览器", "CarLife", "AirPlay", "台铃 4.3 寸", "九号 5 寸", "极核 6.2 寸", "春风 5 寸", "春风 6.2 寸", "张雪 ZXJC"])
+     private enum HeadUnitOutput: Int {
+-        case browser, carLife, airPlay, tailing, ninebot, zeeho, cfmoto5, cfmoto62
++        case browser, carLife, airPlay, tailing, ninebot, zeeho, cfmoto5, cfmoto62, erya
+         var usesInstrumentWiFi: Bool {
+-            self == .tailing || self == .ninebot || self == .zeeho || self == .cfmoto5 || self == .cfmoto62
++            self == .tailing || self == .ninebot || self == .zeeho || self == .cfmoto5 || self == .cfmoto62 || self == .erya
+         }
+         var cfmoto: Bool { self == .cfmoto5 || self == .cfmoto62 }
+     }
+@@ -472,6 +480,15 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+         ninebotSettings.addAction(UIAction { [weak self] _ in self?.revealSettings(output: true) }, for: .touchUpInside)
+         ninebotCard.addArrangedSubview(ninebotSettings)
+         stack.addArrangedSubview(ninebotCard)
++        configureConnectionCard(eryaCard, title: "张雪 ZXJC 连接", symbol: "scooter", color: .systemRed,
++            instructions: "让 iPhone 加入张雪仪表 Wi-Fi（192.168.21.1 网段），仪表停在「手机互联 / 投屏」页后启动 CarPlay。",
++            status: eryaCardStatus)
++        let eryaSettings = UIButton(type: .system)
++        eryaSettings.configuration = .tinted()
++        eryaSettings.configuration?.title = "连接设置"
++        eryaSettings.addAction(UIAction { [weak self] _ in self?.revealSettings(output: true) }, for: .touchUpInside)
++        eryaCard.addArrangedSubview(eryaSettings)
++        stack.addArrangedSubview(eryaCard)
+         configureConnectionCard(tailingCard, title: "台铃 4.3 寸连接", symbol: "scooter", color: .systemOrange,
+             instructions: "iPhone 加入仪表的 Wi-Fi，打开仪表投屏，再启动本机 CarPlay。画面在仪表上显示，操作在 iPhone 上完成。",
+             status: tailingCardStatus)
+@@ -614,6 +631,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+             guard let self, self.running, self.outputMode == .ninebot else { return }
+             self.updateNinebotStatus(message)
+         }
++        receiver.onEryaState = { [weak self] message in
++            guard let self, self.running, self.outputMode == .erya else { return }
++            self.updateEryaStatus(message)
++        }
+         receiver.onTailingState = { [weak self] message in
+             guard let self, self.running, self.outputMode == .tailing else { return }
+             self.updateTailingStatus(message)
+@@ -808,6 +829,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+             return DisplayPlan(width: NinebotOutput.width, height: NinebotOutput.height,
+                                fps: NinebotOutput.fps, codec: .h264, iconWidthMM: icon)
+         }
++        if outputMode == .erya {
++            let icon = ReceiverConfiguration.iconSizes[max(0, iconSizeControl.selectedSegmentIndex)].widthMM
++            return DisplayPlan(width: EryaProfile.zxjc.encodeWidth, height: EryaProfile.zxjc.encodeHeight,
++                               fps: EryaProfile.zxjc.fps, codec: .h264, iconWidthMM: icon)
++        }
+         if outputMode == .tailing {
+             // CarPlay requires at least 320 per side; render 2× the instrument then downsample.
+             let icon = ReceiverConfiguration.iconSizes[max(0, iconSizeControl.selectedSegmentIndex)].widthMM
+@@ -1043,6 +1069,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+         }
+         ninebotCard.isHidden = !showsLocalOutput || outputMode != .ninebot
+         if !running { updateNinebotStatus("等待启动 CarPlay · 仪表 IP：\(ninebotAddressField.text ?? "")") }
++        eryaCard.isHidden = !showsLocalOutput || outputMode != .erya
++        if !running {
++            updateEryaStatus("等待启动 CarPlay · 仪表 IP：\(eryaAddressField.text?.isEmpty == false ? eryaAddressField.text! : "192.168.21.1") 端口 11111/11113")
++        }
+         tailingCard.isHidden = !showsLocalOutput || outputMode != .tailing
+         if !running { updateTailingStatus("等待启动 CarPlay · 仪表 IP：\(tailingAddressField.text ?? "192.168.1.1")") }
+         carLifeCard.isHidden = !showsLocalOutput || outputMode != .carLife
+@@ -1104,6 +1134,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+         if outputMode == .ninebot {
+             config.ninebotAddress = (ninebotAddressField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+         }
++        if outputMode == .erya {
++            config.eryaAddress = (eryaAddressField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
++            config.eryaProfile = .zxjc
++        }
+         if outputMode.usesInstrumentWiFi {
+             let screen = view.window?.screen ?? UIScreen.main
+             let orientation = view.window?.windowScene?.interfaceOrientation
+@@ -1798,6 +1832,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+         zeehoAddressField.isEnabled = value
+         cfmotoAddressField.isEnabled = value
+         ninebotAddressField.isEnabled = value
++        eryaAddressField.isEnabled = value
+         tailingAddressField.isEnabled = value
+         carLifeAddressField.isEnabled = value
+     }
+@@ -2038,6 +2073,9 @@ extension ReceiverViewController {
+         ninebotAddressField.text = defaults.string(forKey: "ninebotAddress") ?? "192.168.1.1"
+         ninebotAddressField.keyboardType = .decimalPad
+         ninebotAddressField.addTarget(self, action: #selector(saveHeadUnitOutput), for: .editingDidEnd)
++        eryaAddressField.text = defaults.string(forKey: "eryaAddress") ?? "192.168.21.1"
++        eryaAddressField.keyboardType = .decimalPad
++        eryaAddressField.addTarget(self, action: #selector(saveHeadUnitOutput), for: .editingDidEnd)
+         tailingAddressField.text = defaults.string(forKey: "tailingAddress") ?? "192.168.1.1"
+         tailingAddressField.keyboardType = .decimalPad
+         tailingAddressField.addTarget(self, action: #selector(saveHeadUnitOutput), for: .editingDidEnd)
+@@ -2064,7 +2102,7 @@ extension ReceiverViewController {
+         }
+         nameField.addTarget(self, action: #selector(receiverNameChanged), for: .editingDidEnd)
+         channelField.keyboardType = .numberPad
+-        [nameField, ipField, ssidField, passwordField, channelField, carLifeAddressField, tailingAddressField, ninebotAddressField, zeehoAddressField, cfmotoAddressField, videoOutputPortField, secureVideoOutputPortField, httpsDomainField, httpsTokenField].forEach {
++        [nameField, ipField, ssidField, passwordField, channelField, carLifeAddressField, tailingAddressField, ninebotAddressField, eryaAddressField, zeehoAddressField, cfmotoAddressField, videoOutputPortField, secureVideoOutputPortField, httpsDomainField, httpsTokenField].forEach {
+             $0.returnKeyType = .done
+             $0.addTarget($0, action: #selector(UIResponder.resignFirstResponder), for: .editingDidEndOnExit)
+             if $0.inputAccessoryView == nil {
+@@ -2085,6 +2123,7 @@ extension ReceiverViewController {
+         UserDefaults.standard.set(zeehoAddressField.text ?? "", forKey: "zeehoAddress")
+         UserDefaults.standard.set(cfmotoAddressField.text ?? "", forKey: "cfmotoAddress")
+         UserDefaults.standard.set(ninebotAddressField.text ?? "", forKey: "ninebotAddress")
++        UserDefaults.standard.set(eryaAddressField.text ?? "", forKey: "eryaAddress")
+         UserDefaults.standard.set(tailingAddressField.text ?? "", forKey: "tailingAddress")
+         refreshVideoOutputSummary()
+     }
+@@ -2357,6 +2396,15 @@ extension ReceiverViewController {
+                     SettingsSection("图标", [.control("CarPlay 图标大小", icon: ("square.grid.2x2.fill", .systemPurple), iconSizeControl)])
+                 ]
+             }
++            if outputMode == .erya {
++                return [
++                    SettingsSection("张雪 ZXJC", [
++                        .info("本机画面", "1280×720 · H.264 · 25 FPS"),
++                        .info("仪表协商", "TCP 11111 镜像 / 11113 控制，13 字节 OK 定参数")
++                    ]),
++                    SettingsSection("图标", [.control("CarPlay 图标大小", icon: ("square.grid.2x2.fill", .systemPurple), iconSizeControl)])
++                ]
++            }
+             if outputMode == .ninebot {
+                 return [
+                     SettingsSection("九号 5 寸", [
+@@ -2685,6 +2733,11 @@ extension ReceiverViewController {
+                     .field("仪表 IP 地址", ninebotAddressField, placeholder: "192.168.1.1"),
+                     .note(ninebotStatus)
+                 ])]
++            case .erya:
++                return [SettingsSection("张雪 ZXJC / 尔雅（11111+11113）", footer: "让 iPhone 加入张雪仪表 Wi-Fi（一般 192.168.21.1 网段），仪表停在「手机互联 / 投屏」页再启动 CarPlay。App 连 11113 读控制，连 11111 每 0.5 秒发 MIRROR_START，拿到 13 字节 OK 后按仪表给的宽高/帧率/码率推 H.264。颜色先按基础语法推，某些仪表不支持 H.264 高级档位（CABAC/8×8），若出现花屏或黑屏请把日志发我。声音仍由 iPhone 或蓝牙输出。", [
++                    .field("仪表 IP 地址", eryaAddressField, placeholder: "192.168.21.1"),
++                    .note(eryaStatus)
++                ])]
+             case .cfmoto5, .cfmoto62:
+                 return [SettingsSection(outputMode == .cfmoto5 ? "春风 5 寸" : "春风 6.2 寸",
+                     footer: "让 iPhone 加入春风仪表 Wi-Fi（如 CFMOTO-xxxxxx），仪表 IP 一般就是网关 192.168.0.1，留空会自动按本机网段取 .1。App 会监听 10920/10921/10922 并向仪表 10930 探测，仪表回连后逐帧拉 H.264：5 寸编码 800×384，6.2 寸 1024×512（按 16 对齐）。声音由 iPhone 或蓝牙输出。", [
+@@ -2708,6 +2761,7 @@ extension ReceiverViewController {
+         if configuration.zeehoAddress != nil { updateZeehoStatus("正在连接极核仪表…") }
+         if configuration.cfmotoProfile != nil { updateCfmotoStatus("正在推流到春风仪表…") }
+         if configuration.ninebotAddress != nil { updateNinebotStatus("正在连接九号仪表…") }
++        if configuration.eryaProfile != nil { updateEryaStatus("正在连接张雪仪表…") }
+         if configuration.tailingAddress != nil { updateTailingStatus("正在连接台铃仪表…") }
+         if configuration.carLifeEnabled {
+             updateCarLifeStatus("正在等待车机连接…")
+diff --git a/TDSCarKit.xcodeproj/project.pbxproj b/TDSCarKit.xcodeproj/project.pbxproj
+index 01f069a..ab7e0d6 100644
+--- a/TDSCarKit.xcodeproj/project.pbxproj
++++ b/TDSCarKit.xcodeproj/project.pbxproj
+@@ -17,6 +17,8 @@
+ 		73708DB94B38AB7D108A63DC /* App/NinebotUDPSocket.swift in Sources */ = {isa = PBXBuildFile; fileRef = D6983BA5CA7041AE8981B978 /* App/NinebotUDPSocket.swift */; };
+ 		787B68294EBA398040FCE3F1 /* App/NinebotProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9D368B6A679BA4668F1A3B6 /* App/NinebotProtocol.swift */; };
+ 		38811CA28378E6A4820813DC /* App/NinebotOutput.swift in Sources */ = {isa = PBXBuildFile; fileRef = 48E1C9F471B51889D986E066 /* App/NinebotOutput.swift */; };
++		CE4D4B3AD941E1704145FBEB /* App/EryaWire.swift in Sources */ = {isa = PBXBuildFile; fileRef = EF8AD941CEF270380E15A04A /* App/EryaWire.swift */; };
++		3FE8A4C3D2B69E60A5786590 /* App/EryaOutput.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6485AFB10C3A26B4A18760EC /* App/EryaOutput.swift */; };
+ 		20981E104E400F63191A9A75 /* App/TailingIdentity.swift in Sources */ = {isa = PBXBuildFile; fileRef = B04FAD42C897506E681468AD /* App/TailingIdentity.swift */; };
+ 		2A62092D5FAB7508B5E75585 /* App/TailingH264Decoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1F1006A6933CF59351244FE /* App/TailingH264Decoder.swift */; };
+ 		F981D54C81AFEB10623F8DF2 /* App/TailingConnection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7BAEDF1212F9D1065D1112FF /* App/TailingConnection.swift */; };
+@@ -103,6 +105,8 @@
+ 		D6983BA5CA7041AE8981B978 /* App/NinebotUDPSocket.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/NinebotUDPSocket.swift; sourceTree = "<group>"; };
+ 		E9D368B6A679BA4668F1A3B6 /* App/NinebotProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/NinebotProtocol.swift; sourceTree = "<group>"; };
+ 		48E1C9F471B51889D986E066 /* App/NinebotOutput.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/NinebotOutput.swift; sourceTree = "<group>"; };
++		EF8AD941CEF270380E15A04A /* App/EryaWire.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/EryaWire.swift; sourceTree = "<group>"; };
++		6485AFB10C3A26B4A18760EC /* App/EryaOutput.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/EryaOutput.swift; sourceTree = "<group>"; };
+ 		B04FAD42C897506E681468AD /* App/TailingIdentity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/TailingIdentity.swift; sourceTree = "<group>"; };
+ 		F1F1006A6933CF59351244FE /* App/TailingH264Decoder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/TailingH264Decoder.swift; sourceTree = "<group>"; };
+ 		7BAEDF1212F9D1065D1112FF /* App/TailingConnection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/TailingConnection.swift; sourceTree = "<group>"; };
+@@ -204,6 +208,8 @@
+ 				D6983BA5CA7041AE8981B978 /* App/NinebotUDPSocket.swift */,
+ 				E9D368B6A679BA4668F1A3B6 /* App/NinebotProtocol.swift */,
+ 				48E1C9F471B51889D986E066 /* App/NinebotOutput.swift */,
++				EF8AD941CEF270380E15A04A /* App/EryaWire.swift */,
++				6485AFB10C3A26B4A18760EC /* App/EryaOutput.swift */,
+ 				E1742C549D25653794782E49 /* App/TailingProtocol.swift */,
+ 				D69FD1F200ECE2D7FA951B51 /* App/TailingSocket.swift */,
+ 				710754EDDB93961D8CFD06B0 /* App/HTTPSConfiguration.swift */,
+@@ -361,6 +367,8 @@
+ 				73708DB94B38AB7D108A63DC /* App/NinebotUDPSocket.swift in Sources */,
+ 				787B68294EBA398040FCE3F1 /* App/NinebotProtocol.swift in Sources */,
+ 				38811CA28378E6A4820813DC /* App/NinebotOutput.swift in Sources */,
++				CE4D4B3AD941E1704145FBEB /* App/EryaWire.swift in Sources */,
++				3FE8A4C3D2B69E60A5786590 /* App/EryaOutput.swift in Sources */,
+ 				BF8C88925F55D6937482C442 /* App/TailingProtocol.swift in Sources */,
+ 				7E96AD8A0902263D7707A076 /* App/TailingSocket.swift in Sources */,
+ 				A3BC836AF3CEF11BA90F2319 /* App/HTTPSConfiguration.swift in Sources */,
