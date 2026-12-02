@@ -154,6 +154,14 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         ninebotStatus.text = message
         ninebotCardStatus.text = message
     }
+    private let eryaCard = UIStackView()
+    private let eryaCardStatus = UILabel()
+    private let eryaStatus = StatusLabel()
+    private let eryaAddressField = UITextField()
+    private func updateEryaStatus(_ message: String) {
+        eryaStatus.text = message
+        eryaCardStatus.text = message
+    }
     private let tailingCard = UIStackView()
     private let tailingCardStatus = UILabel()
     private let tailingAddressField = UITextField()
@@ -190,11 +198,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     /// 原车把手按键（▲ / ▼ / SET），详见 HandlebarController。
     private let handlebar = HandlebarController()
     private let handlebarSwitch = UISwitch()
-    private let headUnitOutput = ChoiceMenu(items: ["浏览器", "CarLife", "AirPlay", "台铃 4.3 寸", "九号 5 寸", "极核 6.2 寸", "春风 5 寸", "春风 6.2 寸"])
+    private let headUnitOutput = ChoiceMenu(items: ["浏览器", "CarLife", "AirPlay", "台铃 4.3 寸", "九号 5 寸", "极核 6.2 寸", "春风 5 寸", "春风 6.2 寸", "张雪 ZXJC"])
     private enum HeadUnitOutput: Int {
-        case browser, carLife, airPlay, tailing, ninebot, zeeho, cfmoto5, cfmoto62
+        case browser, carLife, airPlay, tailing, ninebot, zeeho, cfmoto5, cfmoto62, erya
         var usesInstrumentWiFi: Bool {
-            self == .tailing || self == .ninebot || self == .zeeho || self == .cfmoto5 || self == .cfmoto62
+            self == .tailing || self == .ninebot || self == .zeeho || self == .cfmoto5 || self == .cfmoto62 || self == .erya
         }
         var cfmoto: Bool { self == .cfmoto5 || self == .cfmoto62 }
     }
@@ -472,6 +480,15 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         ninebotSettings.addAction(UIAction { [weak self] _ in self?.revealSettings(output: true) }, for: .touchUpInside)
         ninebotCard.addArrangedSubview(ninebotSettings)
         stack.addArrangedSubview(ninebotCard)
+        configureConnectionCard(eryaCard, title: "张雪 ZXJC 连接", symbol: "scooter", color: .systemRed,
+            instructions: "让 iPhone 加入张雪仪表 Wi-Fi（192.168.21.1 网段），仪表停在「手机互联 / 投屏」页后启动 CarPlay。",
+            status: eryaCardStatus)
+        let eryaSettings = UIButton(type: .system)
+        eryaSettings.configuration = .tinted()
+        eryaSettings.configuration?.title = "连接设置"
+        eryaSettings.addAction(UIAction { [weak self] _ in self?.revealSettings(output: true) }, for: .touchUpInside)
+        eryaCard.addArrangedSubview(eryaSettings)
+        stack.addArrangedSubview(eryaCard)
         configureConnectionCard(tailingCard, title: "台铃 4.3 寸连接", symbol: "scooter", color: .systemOrange,
             instructions: "iPhone 加入仪表的 Wi-Fi，打开仪表投屏，再启动本机 CarPlay。画面在仪表上显示，操作在 iPhone 上完成。",
             status: tailingCardStatus)
@@ -613,6 +630,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         receiver.onNinebotState = { [weak self] message in
             guard let self, self.running, self.outputMode == .ninebot else { return }
             self.updateNinebotStatus(message)
+        }
+        receiver.onEryaState = { [weak self] message in
+            guard let self, self.running, self.outputMode == .erya else { return }
+            self.updateEryaStatus(message)
         }
         receiver.onTailingState = { [weak self] message in
             guard let self, self.running, self.outputMode == .tailing else { return }
@@ -807,6 +828,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             let icon = ReceiverConfiguration.iconSizes[max(0, iconSizeControl.selectedSegmentIndex)].widthMM
             return DisplayPlan(width: NinebotOutput.width, height: NinebotOutput.height,
                                fps: NinebotOutput.fps, codec: .h264, iconWidthMM: icon)
+        }
+        if outputMode == .erya {
+            let icon = ReceiverConfiguration.iconSizes[max(0, iconSizeControl.selectedSegmentIndex)].widthMM
+            return DisplayPlan(width: EryaProfile.zxjc.encodeWidth, height: EryaProfile.zxjc.encodeHeight,
+                               fps: EryaProfile.zxjc.fps, codec: .h264, iconWidthMM: icon)
         }
         if outputMode == .tailing {
             // CarPlay requires at least 320 per side; render 2× the instrument then downsample.
@@ -1043,6 +1069,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         }
         ninebotCard.isHidden = !showsLocalOutput || outputMode != .ninebot
         if !running { updateNinebotStatus("等待启动 CarPlay · 仪表 IP：\(ninebotAddressField.text ?? "")") }
+        eryaCard.isHidden = !showsLocalOutput || outputMode != .erya
+        if !running {
+            updateEryaStatus("等待启动 CarPlay · 仪表 IP：\(eryaAddressField.text?.isEmpty == false ? eryaAddressField.text! : "192.168.21.1") 端口 11111/11113")
+        }
         tailingCard.isHidden = !showsLocalOutput || outputMode != .tailing
         if !running { updateTailingStatus("等待启动 CarPlay · 仪表 IP：\(tailingAddressField.text ?? "192.168.1.1")") }
         carLifeCard.isHidden = !showsLocalOutput || outputMode != .carLife
@@ -1103,6 +1133,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         }
         if outputMode == .ninebot {
             config.ninebotAddress = (ninebotAddressField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if outputMode == .erya {
+            config.eryaAddress = (eryaAddressField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            config.eryaProfile = .zxjc
         }
         if outputMode.usesInstrumentWiFi {
             let screen = view.window?.screen ?? UIScreen.main
@@ -1798,6 +1832,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         zeehoAddressField.isEnabled = value
         cfmotoAddressField.isEnabled = value
         ninebotAddressField.isEnabled = value
+        eryaAddressField.isEnabled = value
         tailingAddressField.isEnabled = value
         carLifeAddressField.isEnabled = value
     }
@@ -2038,6 +2073,9 @@ extension ReceiverViewController {
         ninebotAddressField.text = defaults.string(forKey: "ninebotAddress") ?? "192.168.1.1"
         ninebotAddressField.keyboardType = .decimalPad
         ninebotAddressField.addTarget(self, action: #selector(saveHeadUnitOutput), for: .editingDidEnd)
+        eryaAddressField.text = defaults.string(forKey: "eryaAddress") ?? "192.168.21.1"
+        eryaAddressField.keyboardType = .decimalPad
+        eryaAddressField.addTarget(self, action: #selector(saveHeadUnitOutput), for: .editingDidEnd)
         tailingAddressField.text = defaults.string(forKey: "tailingAddress") ?? "192.168.1.1"
         tailingAddressField.keyboardType = .decimalPad
         tailingAddressField.addTarget(self, action: #selector(saveHeadUnitOutput), for: .editingDidEnd)
@@ -2064,7 +2102,7 @@ extension ReceiverViewController {
         }
         nameField.addTarget(self, action: #selector(receiverNameChanged), for: .editingDidEnd)
         channelField.keyboardType = .numberPad
-        [nameField, ipField, ssidField, passwordField, channelField, carLifeAddressField, tailingAddressField, ninebotAddressField, zeehoAddressField, cfmotoAddressField, videoOutputPortField, secureVideoOutputPortField, httpsDomainField, httpsTokenField].forEach {
+        [nameField, ipField, ssidField, passwordField, channelField, carLifeAddressField, tailingAddressField, ninebotAddressField, eryaAddressField, zeehoAddressField, cfmotoAddressField, videoOutputPortField, secureVideoOutputPortField, httpsDomainField, httpsTokenField].forEach {
             $0.returnKeyType = .done
             $0.addTarget($0, action: #selector(UIResponder.resignFirstResponder), for: .editingDidEndOnExit)
             if $0.inputAccessoryView == nil {
@@ -2085,6 +2123,7 @@ extension ReceiverViewController {
         UserDefaults.standard.set(zeehoAddressField.text ?? "", forKey: "zeehoAddress")
         UserDefaults.standard.set(cfmotoAddressField.text ?? "", forKey: "cfmotoAddress")
         UserDefaults.standard.set(ninebotAddressField.text ?? "", forKey: "ninebotAddress")
+        UserDefaults.standard.set(eryaAddressField.text ?? "", forKey: "eryaAddress")
         UserDefaults.standard.set(tailingAddressField.text ?? "", forKey: "tailingAddress")
         refreshVideoOutputSummary()
     }
@@ -2354,6 +2393,15 @@ extension ReceiverViewController {
             if outputMode == .zeeho {
                 return [
                     SettingsSection("极核 6.2 寸", [.info("仪表画面", "1024×480 · H.264 · 25 FPS")]),
+                    SettingsSection("图标", [.control("CarPlay 图标大小", icon: ("square.grid.2x2.fill", .systemPurple), iconSizeControl)])
+                ]
+            }
+            if outputMode == .erya {
+                return [
+                    SettingsSection("张雪 ZXJC", [
+                        .info("本机画面", "1280×720 · H.264 · 25 FPS"),
+                        .info("仪表协商", "TCP 11111 镜像 / 11113 控制，13 字节 OK 定参数")
+                    ]),
                     SettingsSection("图标", [.control("CarPlay 图标大小", icon: ("square.grid.2x2.fill", .systemPurple), iconSizeControl)])
                 ]
             }
@@ -2685,6 +2733,11 @@ extension ReceiverViewController {
                     .field("仪表 IP 地址", ninebotAddressField, placeholder: "192.168.1.1"),
                     .note(ninebotStatus)
                 ])]
+            case .erya:
+                return [SettingsSection("张雪 ZXJC / 尔雅（11111+11113）", footer: "让 iPhone 加入张雪仪表 Wi-Fi（一般 192.168.21.1 网段），仪表停在「手机互联 / 投屏」页再启动 CarPlay。App 连 11113 读控制，连 11111 每 0.5 秒发 MIRROR_START，拿到 13 字节 OK 后按仪表给的宽高/帧率/码率推 H.264。颜色先按基础语法推，某些仪表不支持 H.264 高级档位（CABAC/8×8），若出现花屏或黑屏请把日志发我。声音仍由 iPhone 或蓝牙输出。", [
+                    .field("仪表 IP 地址", eryaAddressField, placeholder: "192.168.21.1"),
+                    .note(eryaStatus)
+                ])]
             case .cfmoto5, .cfmoto62:
                 return [SettingsSection(outputMode == .cfmoto5 ? "春风 5 寸" : "春风 6.2 寸",
                     footer: "让 iPhone 加入春风仪表 Wi-Fi（如 CFMOTO-xxxxxx），仪表 IP 一般就是网关 192.168.0.1，留空会自动按本机网段取 .1。App 会监听 10920/10921/10922 并向仪表 10930 探测，仪表回连后逐帧拉 H.264：5 寸编码 800×384，6.2 寸 1024×512（按 16 对齐）。声音由 iPhone 或蓝牙输出。", [
@@ -2708,6 +2761,7 @@ extension ReceiverViewController {
         if configuration.zeehoAddress != nil { updateZeehoStatus("正在连接极核仪表…") }
         if configuration.cfmotoProfile != nil { updateCfmotoStatus("正在推流到春风仪表…") }
         if configuration.ninebotAddress != nil { updateNinebotStatus("正在连接九号仪表…") }
+        if configuration.eryaProfile != nil { updateEryaStatus("正在连接张雪仪表…") }
         if configuration.tailingAddress != nil { updateTailingStatus("正在连接台铃仪表…") }
         if configuration.carLifeEnabled {
             updateCarLifeStatus("正在等待车机连接…")

@@ -17,6 +17,8 @@
 		73708DB94B38AB7D108A63DC /* App/NinebotUDPSocket.swift in Sources */ = {isa = PBXBuildFile; fileRef = D6983BA5CA7041AE8981B978 /* App/NinebotUDPSocket.swift */; };
 		787B68294EBA398040FCE3F1 /* App/NinebotProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9D368B6A679BA4668F1A3B6 /* App/NinebotProtocol.swift */; };
 		38811CA28378E6A4820813DC /* App/NinebotOutput.swift in Sources */ = {isa = PBXBuildFile; fileRef = 48E1C9F471B51889D986E066 /* App/NinebotOutput.swift */; };
+		CE4D4B3AD941E1704145FBEB /* App/EryaWire.swift in Sources */ = {isa = PBXBuildFile; fileRef = EF8AD941CEF270380E15A04A /* App/EryaWire.swift */; };
+		3FE8A4C3D2B69E60A5786590 /* App/EryaOutput.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6485AFB10C3A26B4A18760EC /* App/EryaOutput.swift */; };
 		20981E104E400F63191A9A75 /* App/TailingIdentity.swift in Sources */ = {isa = PBXBuildFile; fileRef = B04FAD42C897506E681468AD /* App/TailingIdentity.swift */; };
 		2A62092D5FAB7508B5E75585 /* App/TailingH264Decoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1F1006A6933CF59351244FE /* App/TailingH264Decoder.swift */; };
 		F981D54C81AFEB10623F8DF2 /* App/TailingConnection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7BAEDF1212F9D1065D1112FF /* App/TailingConnection.swift */; };
@@ -103,6 +105,8 @@
 		D6983BA5CA7041AE8981B978 /* App/NinebotUDPSocket.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/NinebotUDPSocket.swift; sourceTree = "<group>"; };
 		E9D368B6A679BA4668F1A3B6 /* App/NinebotProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/NinebotProtocol.swift; sourceTree = "<group>"; };
 		48E1C9F471B51889D986E066 /* App/NinebotOutput.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/NinebotOutput.swift; sourceTree = "<group>"; };
+		EF8AD941CEF270380E15A04A /* App/EryaWire.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/EryaWire.swift; sourceTree = "<group>"; };
+		6485AFB10C3A26B4A18760EC /* App/EryaOutput.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/EryaOutput.swift; sourceTree = "<group>"; };
 		B04FAD42C897506E681468AD /* App/TailingIdentity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/TailingIdentity.swift; sourceTree = "<group>"; };
 		F1F1006A6933CF59351244FE /* App/TailingH264Decoder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/TailingH264Decoder.swift; sourceTree = "<group>"; };
 		7BAEDF1212F9D1065D1112FF /* App/TailingConnection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/TailingConnection.swift; sourceTree = "<group>"; };
@@ -204,6 +208,8 @@
 				D6983BA5CA7041AE8981B978 /* App/NinebotUDPSocket.swift */,
 				E9D368B6A679BA4668F1A3B6 /* App/NinebotProtocol.swift */,
 				48E1C9F471B51889D986E066 /* App/NinebotOutput.swift */,
+				EF8AD941CEF270380E15A04A /* App/EryaWire.swift */,
+				6485AFB10C3A26B4A18760EC /* App/EryaOutput.swift */,
 				E1742C549D25653794782E49 /* App/TailingProtocol.swift */,
 				D69FD1F200ECE2D7FA951B51 /* App/TailingSocket.swift */,
 				710754EDDB93961D8CFD06B0 /* App/HTTPSConfiguration.swift */,
@@ -361,6 +367,8 @@
 				73708DB94B38AB7D108A63DC /* App/NinebotUDPSocket.swift in Sources */,
 				787B68294EBA398040FCE3F1 /* App/NinebotProtocol.swift in Sources */,
 				38811CA28378E6A4820813DC /* App/NinebotOutput.swift in Sources */,
+				CE4D4B3AD941E1704145FBEB /* App/EryaWire.swift in Sources */,
+				3FE8A4C3D2B69E60A5786590 /* App/EryaOutput.swift in Sources */,
 				BF8C88925F55D6937482C442 /* App/TailingProtocol.swift in Sources */,
 				7E96AD8A0902263D7707A076 /* App/TailingSocket.swift in Sources */,
 				A3BC836AF3CEF11BA90F2319 /* App/HTTPSConfiguration.swift in Sources */,

@@ -54,6 +54,8 @@ final class NativeReceiver {
     private let cfmoto5 = CfmotoOutput(name: "cfmoto5")
     private let cfmoto62 = CfmotoOutput(name: "cfmoto62")
     var onCfmotoState: ((String) -> Void)?
+    private let erya = EryaOutput(name: "erya")
+    var onEryaState: ((String) -> Void)?
     private let tailing = TailingOutput()
     var onTailingState: ((String) -> Void)?
     private lazy var carLink = CarLinkRelay(queue: queue)
@@ -116,6 +118,12 @@ final class NativeReceiver {
                              onState: { [weak self] in self?.onCfmotoState?($0) },
                              onLog: { [weak self] in self?.log($0) },
                              requestKeyframe: { [weak self] in self?.requestKeyFrame(reason: "春风解码恢复") })
+            }
+            if let profile = configuration.eryaProfile, let target = configuration.eryaAddress, !target.isEmpty {
+                self.erya.start(localAddress: configuration.address, targetAddress: target, profile: profile,
+                                onState: { [weak self] in self?.onEryaState?($0) },
+                                onLog: { [weak self] in self?.log($0) },
+                                requestKeyframe: { [weak self] in self?.requestKeyFrame(reason: "张雪解码恢复") })
             }
             if let target = configuration.ninebotAddress {
                 self.ninebot.start(localAddress: configuration.address, targetAddress: target,
@@ -339,6 +347,7 @@ final class NativeReceiver {
         ninebot.stop()
         cfmoto5.stop()
         cfmoto62.stop()
+        erya.stop()
         tailing.stop()
         carLink.stop()
         #if DEBUG
@@ -435,6 +444,7 @@ final class NativeReceiver {
                     self.videoOutput.append(data, codec: codec)
                     if configuration.zeehoAddress != nil { self.zeeho.append(data, codec: codec, keyframe: keyframe) }
                     if configuration.ninebotAddress != nil { self.ninebot.append(data, codec: codec, keyframe: keyframe) }
+                    if configuration.eryaProfile != nil { self.erya.append(data, codec: codec, keyframe: keyframe) }
                     if let cfmoto = configuration.cfmotoProfile {
                         let output = cfmoto == .sixInch ? self.cfmoto62 : self.cfmoto5
                         output.append(data, codec: codec, keyframe: keyframe)

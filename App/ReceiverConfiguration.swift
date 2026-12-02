@@ -32,6 +32,9 @@ struct ReceiverConfiguration {
     var cfmotoAddress: String?
     var cfmotoProfile: CfmotoProfile?
     var ninebotAddress: String?
+    /// 张雪 ZXJC（尔雅 EryaNet）：连仪表 11113 读控制、11111 推 H.264，先发 MIRROR_START 等 OK。
+    var eryaAddress: String?
+    var eryaProfile: EryaProfile?
     var tailingAddress: String?
     var tailingPhoneInfo: TailingPhoneInfo?
     var carLinkRelayAddress: String?
@@ -162,6 +165,15 @@ struct ReceiverConfiguration {
                   !cfmotoAddress.hasPrefix("169.254."), UInt32(bigEndian: target.s_addr) < 0xe0000000,
                   !cfmotoAddress.hasSuffix(".0"), !cfmotoAddress.hasSuffix(".255") else {
                 throw ConfigurationError("请输入春风仪表真实的 IPv4 地址（不能用网段地址 .0 或广播地址 .255），留空则自动取网关 .1。")
+            }
+        }
+        if let eryaAddress, !eryaAddress.isEmpty {
+            var target = in_addr()
+            guard inet_pton(AF_INET, eryaAddress, &target) == 1, eryaAddress != address,
+                  !eryaAddress.hasPrefix("127."), !eryaAddress.hasPrefix("0."),
+                  !eryaAddress.hasPrefix("169.254."), UInt32(bigEndian: target.s_addr) < 0xe0000000,
+                  !eryaAddress.hasSuffix(".0"), !eryaAddress.hasSuffix(".255") else {
+                throw ConfigurationError("请输入张雪仪表真实的 IPv4 地址（热点网关一般 192.168.21.1）。")
             }
         }
         if let ninebotAddress {
