@@ -1,6 +1,6 @@
 diff --git a/App/EryaOutput.swift b/App/EryaOutput.swift
 new file mode 100644
-index 0000000..e0dc250
+index 0000000..a1d1e96
 --- /dev/null
 +++ b/App/EryaOutput.swift
 @@ -0,0 +1,511 @@
@@ -157,7 +157,7 @@ index 0000000..e0dc250
 +                case .failed(let error):
 +                    self.fail("镜像端口连接失败：\(error.localizedDescription)")
 +                case .waiting(let error):
-+                    self.onLog?("镜像端口等待网络：\(error.localizedDescription)")
++                    self.onLog("镜像端口等待网络：\(error.localizedDescription)")
 +                default:
 +                    break
 +                }
@@ -172,7 +172,7 @@ index 0000000..e0dc250
 +            let connection = NWConnection(host: NWEndpoint.Host(target), port: port, using: tcpParameters())
 +            control = connection
 +            connection.stateUpdateHandler = { [weak self] state in
-+                if case .ready = state { self?.onLog?("EY 控制通道已连上（\(self?.target ?? ""):\(EryaWire.controlPort)）") }
++                if case .ready = state { self?.onLog("EY 控制通道已连上（\(self?.target ?? ""):\(EryaWire.controlPort)）") }
 +            }
 +            connection.start(queue: queue)
 +            receiveControl(connection)
@@ -186,7 +186,7 @@ index 0000000..e0dc250
 +                    self.consumeInbox()
 +                }
 +                if let error {
-+                    self.onLog?("镜像收包结束：\(error.localizedDescription)")
++                    self.onLog("镜像收包结束：\(error.localizedDescription)")
 +                    if self.active { self.fail("镜像连接中断") }
 +                    return
 +                }
@@ -200,7 +200,7 @@ index 0000000..e0dc250
 +            connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, complete, error in
 +                guard let self else { return }
 +                if let data, !data.isEmpty, data.count > 16 {
-+                    self.onLog?("EY 控制下行 \(data.count) 字节")
++                    self.onLog("EY 控制下行 \(data.count) 字节")
 +                }
 +                if error != nil || complete { return }
 +                self.receiveControl(connection)
@@ -265,12 +265,12 @@ index 0000000..e0dc250
 +                    acks += 1
 +                    lastAckAt = ProcessInfo.processInfo.systemUptime
 +                    if acks <= 2 || acks % 200 == 0 {
-+                        onLog?("尔雅 ACK \(String(decoding: payload.prefix(80), as: UTF8.self))")
++                        onLog("尔雅 ACK \(String(decoding: payload.prefix(80), as: UTF8.self))")
 +                    }
 +                } else if opcode == EryaWire.functionSize {
-+                    onLog?("仪表要求改宽高：\(String(decoding: payload, as: UTF8.self))")
++                    onLog("仪表要求改宽高：\(String(decoding: payload, as: UTF8.self))")
 +                } else {
-+                    onLog?("尔雅回包 func=\(opcode) len=\(payload.count)")
++                    onLog("尔雅回包 func=\(opcode) len=\(payload.count)")
 +                }
 +            }
 +        }
@@ -284,7 +284,7 @@ index 0000000..e0dc250
 +            encodeHeight = EryaWire.even(height)
 +            fps = parsed.fps
 +            bitrate = max(parsed.kbps, 800) * 1000
-+            onLog?("尔雅面板：竖屏 \(parsed.portraitWidth)×\(parsed.portraitHeight) · 横屏 \(parsed.landscapeWidth)×\(parsed.landscapeHeight) · \(parsed.fps)fps · \(parsed.kbps)kbps")
++            onLog("尔雅面板：竖屏 \(parsed.portraitWidth)×\(parsed.portraitHeight) · 横屏 \(parsed.landscapeWidth)×\(parsed.landscapeHeight) · \(parsed.fps)fps · \(parsed.kbps)kbps")
 +            report("仪表参数 \(encodeWidth)×\(encodeHeight) @\(fps)fps \(parsed.kbps)kbps，等待画面…")
 +            startPush()
 +            startHeartbeat()
@@ -312,7 +312,7 @@ index 0000000..e0dc250
 +            send(mirror, EryaWire.video(stampMS: stamp, h264: frame.data))
 +            framesSent += 1
 +            if framesSent == 5 { report("正在投屏 · \(encodeWidth)×\(encodeHeight) · 尔雅(TCP)") }
-+            if framesSent % 200 == 0 { onLog?("尔雅已送 \(framesSent) 帧 · ACK \(acks)") }
++            if framesSent % 200 == 0 { onLog("尔雅已送 \(framesSent) 帧 · ACK \(acks)") }
 +        }
 +
 +        private func startHeartbeat() {
@@ -322,12 +322,12 @@ index 0000000..e0dc250
 +            timer.setEventHandler { [weak self] in
 +                guard let self else { return }
 +                guard self.acks > 0 else {
-+                    self.onLog?("尔雅面板未回 ACK（该车型可能不回包，不影响推送）")
++                    self.onLog("尔雅面板未回 ACK（该车型可能不回包，不影响推送）")
 +                    return
 +                }
 +                let now = ProcessInfo.processInfo.systemUptime
 +                if now - self.lastAckAt > 12 {
-+                    self.onLog?("尔雅 12 秒没有 ACK，车端可能已退出投屏")
++                    self.onLog("尔雅 12 秒没有 ACK，车端可能已退出投屏")
 +                    self.lastAckAt = now
 +                }
 +            }
@@ -337,7 +337,7 @@ index 0000000..e0dc250
 +
 +        private func fail(_ message: String) {
 +            guard active else { return }
-+            onLog?("\(profile.label)输出失败：\(message)")
++            onLog("\(profile.label)输出失败：\(message)")
 +            report("\(profile.label)：\(message)")
 +            teardown(retry: true)
 +        }
@@ -501,7 +501,7 @@ index 0000000..e0dc250
 +
 +        private func logCodecFailure(_ stage: String, _ error: Error) {
 +            let now = ProcessInfo.processInfo.systemUptime
-+            if now - lastCodecFailure > 4 { onLog?("\(profile.label)\(stage)恢复：\(error.localizedDescription)") }
++            if now - lastCodecFailure > 4 { onLog("\(profile.label)\(stage)恢复：\(error.localizedDescription)") }
 +            lastCodecFailure = now
 +        }
 +
